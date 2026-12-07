@@ -84,6 +84,12 @@ td.num{text-align:right;white-space:nowrap}
 .alerts ul{margin:6px 0 0;padding-left:20px}
 select.status{padding:5px 6px;width:auto;font-size:.9rem}
 
+.tpos{color:var(--ok)} .tneg{color:var(--danger)}
+.bar{height:6px;background:#e8edf2;border-radius:3px;margin-top:4px;min-width:90px}
+.bar i{display:block;height:100%;border-radius:3px}
+.bar i.pos{background:var(--ok)} .bar i.neg{background:var(--danger)}
+.sit{display:inline-block;padding:2px 8px;border-radius:99px;font-size:.88rem;font-weight:700}
+.sit.ok{background:var(--ok-bg);color:#145a43} .sit.vence{background:var(--warn-bg);color:#7a4f0c} .sit.vencido{background:var(--danger-bg);color:#8a1a10}
 .tabs{display:flex;gap:6px;border-bottom:2px solid var(--line)}
 .tabs button{background:transparent;border:0;padding:10px 14px;font-weight:700;color:var(--muted);cursor:pointer;border-bottom:3px solid transparent;margin-bottom:-2px}
 .tabs button[aria-selected=true]{color:var(--primary);border-bottom-color:var(--primary)}
@@ -134,6 +140,7 @@ const CONFIG_PADRAO = {
   nomeEmpregador: "",
   nomeFuncionaria: "",
   inicioControle: "",   // AAAA-MM-DD: dias antes disso não contam falta nem extra
+  prazoBancoMeses: 6,   // meses para compensar o saldo positivo de horas
   // minutos contratados por dia da semana: dom, seg, ter, qua, qui, sex, sáb
   cargaDia: [0, 480, 480, 480, 480, 480, 240],
   toleranciaMin: 0,
@@ -178,6 +185,7 @@ let alvoUid = null, funcionarias = [];
 let mes = dKey(new Date()).slice(0, 7);
 let regs = [], dias = {};
 let unsub = [], aba = "mes", relogioTimer = null;
+let todosRegs = [], todosDias = {};   // histórico completo (aba Visão geral)
 
 /* ============================== login =============================== */
 function telaLogin(erro = "") {
@@ -263,19 +271,19 @@ function noturnoMin(a, b) {
   return janelas.reduce((t, [x, y]) => t + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0) / 60000;
 }
 
-function calcMes() {
-  const [Y, M] = mes.split("-").map(Number), n = new Date(Y, M, 0).getDate();
+function calcMes(mesRef = mes, R = regs, D = dias) {
+  const [Y, M] = mesRef.split("-").map(Number), n = new Date(Y, M, 0).getDate();
   const hojeK = dKey(new Date()), tol = Number(config.toleranciaMin) || 0;
   const linhas = [], tot = { w: 0, extra: 0, falta: 0, not: 0, feriadoTrab: 0 };
   for (let d = 1; d <= n; d++) {
-    const date = `${mes}-${pad(d)}`, dow = new Date(Y, M - 1, d).getDay();
-    const todos = regs.filter(r => r.date === date).sort((a, b) => a.ts - b.ts);
+    const date = `${mesRef}-${pad(d)}`, dow = new Date(Y, M - 1, d).getDay();
+    const todos = R.filter(r => r.date === date).sort((a, b) => a.ts - b.ts);
     const at = todos.filter(r => !r.anulado);
-    const stDoc = dias[date]?.status || "normal", obs = dias[date]?.obs || "";
+    const stDoc = D[date]?.status || "normal", obs = D[date]?.obs || "";
     // Última ação vence: se houve batida/edição/restauração DEPOIS de marcar falta ou atestado, a marcação é ignorada.
     const acaoMs = p => Math.max(p.criadoEm?.toMillis ? p.criadoEm.toMillis() : (p.ts || 0), p.restauradoEm || 0, ...(p.historico || []).map(h => h.em || 0));
     const ultimaBatida = at.length ? Math.max(...at.map(acaoMs)) : 0;
-    const stIgnorado = (stDoc === "falta" || stDoc === "atestado") && at.length > 0 && ultimaBatida > (dias[date]?.em || 0);
+    const stIgnorado = (stDoc === "falta" || stDoc === "atestado") && at.length > 0 && ultimaBatida > (D[date]?.em || 0);
     const st = stIgnorado ? "normal" : stDoc;
     const anterior = !!config.inicioControle && date < config.inicioControle;
     const futuro = date > hojeK || anterior, ehHoje = date === hojeK;
@@ -404,11 +412,12 @@ function renderAdmin() {
   <div class="wrap stack">
     <div class="tabs no-print" role="tablist">
       <button role="tab" aria-selected="${aba === "mes"}" onclick="trocaAba('mes')">Controle mensal</button>
+      <button role="tab" aria-selected="${aba === "geral"}" onclick="trocaAba('geral')">Visão geral</button>
       <button role="tab" aria-selected="${aba === "ajustes"}" onclick="trocaAba('ajustes')">Ajustes</button>
     </div>
     <div id="conteudo"></div>
   </div>`;
-  if (aba === "mes") renderMes(f); else renderAjustes();
+  if (aba === "mes") renderMes(f); else if (aba === "geral") carregarGeral(); else renderAjustes();
 }
 function trocaAba(a) { aba = a; renderAdmin(); }
 
@@ -464,6 +473,110 @@ function renderMes(f) {
   </div>`;
   const sel = $("#selF"); if (sel) sel.onchange = e => { alvoUid = e.target.value; ouvir(); };
 }
+/* ---------- Visão geral (todos os meses) ---------- */
+async function carregarGeral() {
+  const box = $("#conteudo");
+  if (!alvoUid) { box.innerHTML = `<div class="card"><p>Nenhuma funcionária cadastrada.</p></div>`; return; }
+  box.innerHTML = `<div class="card"><p>Carregando o histórico...</p></div>`;
+  try {
+    const [r, d] = await Promise.all([
+      db.collection("registros").where("uid", "==", alvoUid).get(),
+      db.collection("dias").where("uid", "==", alvoUid).get()
+    ]);
+    todosRegs = r.docs.map(x => ({ id: x.id, ...x.data() }));
+    todosDias = {}; d.docs.forEach(x => todosDias[x.data().date] = x.data());
+    renderGeral();
+  } catch (e) {
+    console.error(e);
+    box.innerHTML = `<div class="msg erro">Não foi possível carregar o histórico: ${esc(e.message)}</div>`;
+  }
+}
+
+function mesesDoControle() {
+  const hojeM = dKey(new Date()).slice(0, 7);
+  const primeiro = todosRegs.length ? todosRegs.reduce((a, r) => r.date < a ? r.date : a, todosRegs[0].date).slice(0, 7) : null;
+  const ini = config.inicioControle ? config.inicioControle.slice(0, 7) : (primeiro || hojeM);
+  const out = [];
+  for (let m = ini; m <= hojeM; m = mesMais(m, 1)) out.push(m);
+  return out;
+}
+
+/* Saldo do mês = extras menos faltas/atrasos. Saldo positivo vira um "lote" com prazo para compensar.
+   Saldo negativo abate primeiro do lote mais antigo que ainda estava no prazo naquele mês. */
+function calcGeral() {
+  const prazo = Number(config.prazoBancoMeses) || 6;
+  const hojeM = dKey(new Date()).slice(0, 7);
+  let lotes = [], deve = 0;
+  const linhas = mesesDoControle().map(m => {
+    const { tot } = calcMes(m, todosRegs, todosDias);
+    const saldo = Math.round(tot.extra - tot.falta);
+    if (saldo < 0) {
+      let d = -saldo;
+      for (const l of lotes) { if (d <= 0) break; if (m > l.ate) continue; const t = Math.min(l.min, d); l.min -= t; d -= t; }
+      deve += d;
+    } else if (saldo > 0) {
+      const q = Math.min(deve, saldo); deve -= q;
+      if (saldo - q > 0) lotes.push({ mes: m, min: saldo - q, orig: saldo - q, ate: mesMais(m, prazo) });
+    }
+    // Acumulado = horas positivas ainda dentro do prazo menos o saldo negativo. Horas vencidas aparecem à parte.
+    const acumulado = lotes.filter(l => m <= l.ate).reduce((a, l) => a + l.min, 0) - deve;
+    return { m, tot, saldo, acumulado, atual: m === hojeM };
+  });
+  lotes = lotes.filter(l => l.min > 0).map(l => ({ ...l, situacao: hojeM > l.ate ? "vencido" : hojeM === l.ate ? "vence" : "ok" }));
+  return { linhas, lotes, deve, prazo };
+}
+
+function sinal(m) { return (m > 0 ? "+" : "") + hm(m); }
+const cls = m => m > 0 ? "tpos" : m < 0 ? "tneg" : "";
+
+function renderGeral() {
+  const box = $("#conteudo");
+  const { linhas, lotes, deve, prazo } = calcGeral();
+  const acum = linhas.length ? linhas[linhas.length - 1].acumulado : 0;
+  const maxAbs = Math.max(60, ...linhas.map(l => Math.abs(l.saldo)));
+  const vencidos = lotes.filter(l => l.situacao === "vencido").reduce((a, l) => a + l.min, 0);
+  const proximo = lotes.find(l => l.situacao !== "vencido");
+  const rotulo = { ok: "No prazo", vence: "Vence este mês", vencido: "Passou do prazo" };
+  box.innerHTML = `<div class="stack">
+    <div class="row between no-print">
+      <h2>Saldo de horas, mês a mês</h2>
+      <button class="btn ghost" onclick="carregarGeral()">Atualizar</button>
+    </div>
+    <div class="kpis">
+      <div class="kpi ${acum > 0 ? "pos" : acum < 0 ? "neg" : ""}"><b>${sinal(acum)}</b><span>Saldo acumulado hoje (dentro do prazo)</span></div>
+      <div class="kpi"><b>${proximo ? hm(proximo.min) : "00:00"}</b><span>${proximo ? "Vence em " + mesLabel(proximo.ate) : "Nada a vencer"}</span></div>
+      <div class="kpi ${vencidos > 0 ? "neg" : ""}"><b>${hm(vencidos)}</b><span>Passaram do prazo</span></div>
+      <div class="kpi"><b>${prazo} meses</b><span>Prazo para compensar</span></div>
+    </div>
+    ${deve > 0 ? `<div class="msg info">Saldo negativo de ${hm(deve)}: ela trabalhou menos que o contratado e não havia horas positivas no prazo para abater. Será abatido das próximas horas extras.</div>` : ""}
+    ${vencidos > 0 ? `<div class="alerts"><strong>Atenção</strong><p style="margin:6px 0 0">${hm(vencidos)} de horas positivas passaram do prazo de ${prazo} meses sem serem compensadas. Veja na lista abaixo e combine com o contador como acertar.</p></div>` : ""}
+    <div class="tablewrap"><table>
+      <thead><tr><th>Mês</th><th class="num">Trabalhadas</th><th class="num">Extras</th><th class="num">Faltas e atrasos</th><th class="num">Saldo do mês</th><th class="num">Acumulado</th><th class="no-print"></th></tr></thead>
+      <tbody>${linhas.length ? linhas.slice().reverse().map(l => `<tr class="${l.atual ? "hoje" : ""}">
+        <td><b>${mesLabel(l.m)}</b>${l.atual ? ` <span class="muted small">(em andamento)</span>` : ""}</td>
+        <td class="num">${hm(l.tot.w)}</td>
+        <td class="num">${l.tot.extra ? hm(l.tot.extra) : ""}</td>
+        <td class="num">${l.tot.falta ? hm(l.tot.falta) : ""}</td>
+        <td class="num"><b class="${cls(l.saldo)}">${sinal(l.saldo)}</b><div class="bar" aria-hidden="true"><i class="${l.saldo < 0 ? "neg" : "pos"}" style="width:${Math.round(Math.abs(l.saldo) / maxAbs * 100)}%"></i></div></td>
+        <td class="num"><b class="${cls(l.acumulado)}">${sinal(l.acumulado)}</b></td>
+        <td class="no-print"><button class="btn plain" onclick="abrirMes('${l.m}')">Abrir mês</button></td>
+      </tr>`).join("") : `<tr><td colspan="7" class="muted">Ainda não há meses para mostrar. Confira a data de início em Ajustes.</td></tr>`}</tbody>
+    </table></div>
+    <div class="card stack">
+      <h3>Horas positivas e prazo para compensar</h3>
+      ${lotes.length ? `<div class="tablewrap" style="border:0"><table style="min-width:0">
+        <thead><tr><th>Mês em que foram feitas</th><th class="num">Ainda a compensar</th><th>Compensar até</th><th>Situação</th></tr></thead>
+        <tbody>${lotes.map(l => `<tr><td>${mesLabel(l.mes)}</td>
+          <td class="num"><b>${hm(l.min)}</b>${l.min < l.orig ? ` <span class="muted small">de ${hm(l.orig)}</span>` : ""}</td>
+          <td>${mesLabel(l.ate)}</td><td><span class="sit ${l.situacao}">${rotulo[l.situacao]}</span></td></tr>`).join("")}</tbody></table></div>`
+        : `<p class="muted">Nenhuma hora positiva pendente.</p>`}
+      <p class="small muted">Como o saldo é calculado: saldo do mês = horas extras menos faltas e atrasos. Quando o mês fica negativo, o sistema abate primeiro das horas positivas mais antigas que ainda estão no prazo. O prazo de ${prazo} meses pode ser mudado em Ajustes. Dias antes da data de início do controle não entram na conta.</p>
+    </div>
+  </div>`;
+}
+
+function abrirMes(m) { mes = m; aba = "mes"; ouvir(); renderAdmin(); }
+
 function mudaMes(n) { mes = mesMais(mes, n); ouvir(); }
 
 async function mudaStatus(date, st) {
@@ -586,6 +699,7 @@ function renderAjustes() {
         <p class="small muted">Dias anteriores a esta data não contam falta nem hora extra, então não precisa lançar nada para trás. Deixe vazio para contar o mês inteiro.</p></div>
       <div class="grid2">
         <div><label for="cTol">Tolerância diária (minutos)</label><input id="cTol" type="number" min="0" max="30" value="${c.toleranciaMin}"></div>
+        <div><label for="cPrazo">Prazo para compensar horas extras (meses)</label><input id="cPrazo" type="number" min="1" max="12" value="${c.prazoBancoMeses}"></div>
         <div><label for="cInt">Intervalo mínimo (minutos)</label><input id="cInt" type="number" min="30" max="240" value="${c.intervaloMin}">
           <p class="small muted">60 por padrão. Só use 30 com acordo escrito.</p></div>
       </div>
@@ -615,7 +729,7 @@ function renderAjustes() {
     e.preventDefault();
     const carga = DOW.map((_, i) => Number($(`#cd${i}`).value) || 0);
     if (carga.reduce((a, b) => a + b, 0) > 2640) { $("#cfgMsg").innerHTML = `<div class="msg erro">A soma semanal passa de 44h (2640 min). Ajuste os dias.</div>`; return; }
-    const nova = { nomeEmpregador: $("#cEmp").value.trim(), nomeFuncionaria: $("#cFun").value.trim(), inicioControle: $("#cIni").value || "", cargaDia: carga, toleranciaMin: Number($("#cTol").value) || 0,
+    const nova = { nomeEmpregador: $("#cEmp").value.trim(), nomeFuncionaria: $("#cFun").value.trim(), inicioControle: $("#cIni").value || "", prazoBancoMeses: Math.min(12, Math.max(1, Number($("#cPrazo").value) || 6)), cargaDia: carga, toleranciaMin: Number($("#cTol").value) || 0,
       intervaloMin: Number($("#cInt").value) || 60, exigirGeo: $("#cGeo").checked, raioM: Number($("#cRaio").value) || 150,
       lat: $("#cLat").value === "" ? null : Number($("#cLat").value), lng: $("#cLng").value === "" ? null : Number($("#cLng").value) };
     await db.collection("config").doc("geral").set(nova);
